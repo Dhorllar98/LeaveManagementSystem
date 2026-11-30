@@ -23,18 +23,21 @@ public class UserService : IUserService
     private readonly ILogger<UserService> _logger;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IConfiguration _configuration;
+    private readonly IPhotoService _photoService;
 
     public UserService(
-        IAppDbContext context,
-        IEmailService emailService,
-        ILeaveAllocationService leaveAllocationService,
-        ILogger<UserService> logger,
-        IServiceScopeFactory scopeFactory,
-        IConfiguration configuration)
+     IAppDbContext context,
+     IEmailService emailService,
+     ILeaveAllocationService leaveAllocationService,
+     IPhotoService photoService,
+     ILogger<UserService> logger,
+     IServiceScopeFactory scopeFactory,
+     IConfiguration configuration)
     {
         _context = context;
         _emailService = emailService;
         _leaveAllocationService = leaveAllocationService;
+        _photoService = photoService;
         _logger = logger;
         _scopeFactory = scopeFactory;
         _configuration = configuration;
@@ -687,62 +690,70 @@ public class UserService : IUserService
     }
 
     public async Task<ApiResponse<object>> UploadDocumentAsync(
-        Guid currentUserId,
-        Guid? targetUserId,
-        string documentName,
-        string documentType,
-        IFormFile file,
-        CancellationToken cancellationToken = default)
+          Guid currentUserId,
+          Guid? targetUserId,
+          string documentName,
+          string documentType,
+          IFormFile file,
+          CancellationToken cancellationToken = default)
     {
         if (file == null || file.Length == 0)
             return ApiResponse<object>.FailureResponse("Please upload a valid file.", 400);
 
-        var currentUser = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == currentUserId, cancellationToken);
+        var currentUser = await _context.Users
+            .AsNoTracking()
+            .FirstOrDefaultAsync(u => u.Id == currentUserId, cancellationToken);
+
         if (currentUser?.OrganizationId == null)
             return ApiResponse<object>.FailureResponse("User organization not found.", 400);
 
-        Guid ownerId = currentUserId;
+        Guid recipientId = currentUserId;
+
         if (targetUserId.HasValue && targetUserId.Value != currentUserId)
         {
-            if (currentUser.Role != UserRole.HR)
-                return ApiResponse<object>.FailureResponse("Only HR can upload documents on behalf of other employees.", 403);
+            var targetUser = await _context.Users
+                .AsNoTracking()
+                .FirstOrDefaultAsync(
+                    u => u.Id == targetUserId.Value && u.OrganizationId == currentUser.OrganizationId,
+                    cancellationToken);
 
-            var targetUser = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == targetUserId.Value && u.OrganizationId == currentUser.OrganizationId, cancellationToken);
             if (targetUser == null)
-                return ApiResponse<object>.FailureResponse("Target employee not found in your organization.", 404);
+                return ApiResponse<object>.FailureResponse("Target user not found in your organization.", 404);
 
-            ownerId = targetUserId.Value;
+            bool canSendToTarget = currentUser.Role == UserRole.HR ||
+                                   targetUser.Role == UserRole.HR ||
+                                   (currentUser.TeamLeadId.HasValue && targetUser.Id == currentUser.TeamLeadId.Value) ||
+                                   targetUser.OrganizationId == currentUser.OrganizationId;
+
+            if (!canSendToTarget)
+                return ApiResponse<object>.FailureResponse("You are not authorized to send documents to this user.", 403);
+
+            recipientId = targetUser.Id;
         }
 
-        string uploadsFolder = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", "uploads", "documents");
-        if (!Directory.Exists(uploadsFolder))
-            Directory.CreateDirectory(uploadsFolder);
-
-        string uniqueFileName = $"{Guid.NewGuid()}_{Path.GetFileName(file.FileName)}";
-        string filePath = Path.Combine(uploadsFolder, uniqueFileName);
-
-        using (var stream = new FileStream(filePath, FileMode.Create))
-        {
-            await file.CopyToAsync(stream, cancellationToken);
-        }
-
-        string relativePath = $"/uploads/documents/{uniqueFileName}";
+        var cloudinaryUrl = await _photoService.UploadDocumentAsync(file, "leave-management/documents", cancellationToken);
+        if (string.IsNullOrWhiteSpace(cloudinaryUrl))
+            return ApiResponse<object>.FailureResponse("Failed to upload file to cloud storage.", 500);
 
         var document = new EmployeeDocument
         {
             Id = Guid.NewGuid(),
             OrganizationId = currentUser.OrganizationId.Value,
-            UserId = ownerId,
+            UserId = recipientId,
+            UploadedById = currentUserId,
             DocumentName = string.IsNullOrWhiteSpace(documentName) ? file.FileName : documentName.Trim(),
             DocumentType = string.IsNullOrWhiteSpace(documentType) ? "Credential" : documentType.Trim(),
-            FilePath = relativePath,
+            FilePath = cloudinaryUrl,
             UploadedAt = DateTime.UtcNow
         };
 
         await _context.EmployeeDocuments.AddAsync(document, cancellationToken);
         await _context.SaveChangesAsync(cancellationToken);
 
-        return ApiResponse<object>.SuccessResponse(new { document.Id, document.FilePath }, "Document uploaded successfully.", 201);
+        return ApiResponse<object>.SuccessResponse(
+            new { document.Id, document.UserId, document.UploadedById, document.FilePath },
+            "Document uploaded successfully.",
+            201);
     }
 
     public async Task<ApiResponse<IEnumerable<EmployeeDocumentDto>>> GetOrgDocumentsAsync(
@@ -750,22 +761,42 @@ public class UserService : IUserService
         Guid? employeeId,
         CancellationToken cancellationToken = default)
     {
-        var currentUser = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == currentUserId, cancellationToken);
+        var currentUser = await _context.Users
+            .AsNoTracking()
+            .FirstOrDefaultAsync(u => u.Id == currentUserId, cancellationToken);
+
         if (currentUser?.OrganizationId == null)
             return ApiResponse<IEnumerable<EmployeeDocumentDto>>.FailureResponse("User organization not found.", 400);
 
         var query = _context.EmployeeDocuments
             .AsNoTracking()
             .Include(d => d.User)
+            .Include(d => d.UploadedBy)
             .Where(d => d.OrganizationId == currentUser.OrganizationId.Value);
 
-        if (currentUser.Role != UserRole.HR)
+        if (currentUser.Role == UserRole.HR)
         {
-            query = query.Where(d => d.UserId == currentUserId);
+            if (employeeId.HasValue)
+            {
+                query = query.Where(d => d.UserId == employeeId.Value || d.UploadedById == employeeId.Value);
+            }
         }
-        else if (employeeId.HasValue)
+        else if (currentUser.Role == UserRole.TeamLead)
         {
-            query = query.Where(d => d.UserId == employeeId.Value);
+            query = query.Where(d =>
+                d.UserId == currentUserId ||
+                d.UploadedById == currentUserId ||
+                (d.User != null && d.User.TeamLeadId == currentUserId));
+
+            if (employeeId.HasValue)
+            {
+                query = query.Where(d => d.UserId == employeeId.Value || d.UploadedById == employeeId.Value);
+            }
+        }
+        else
+        {
+            // Employees see documents sent to/owned by them or uploaded/sent by them
+            query = query.Where(d => d.UserId == currentUserId || d.UploadedById == currentUserId);
         }
 
         var docs = await query
@@ -775,6 +806,8 @@ public class UserService : IUserService
                 Id = d.Id,
                 UserId = d.UserId,
                 EmployeeName = d.User != null ? d.User.FullName : "N/A",
+                UploadedById = d.UploadedById,
+                UploadedByName = d.UploadedBy != null ? d.UploadedBy.FullName : "N/A",
                 DocumentName = d.DocumentName,
                 DocumentType = d.DocumentType,
                 FilePath = d.FilePath,

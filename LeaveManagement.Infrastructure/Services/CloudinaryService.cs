@@ -1,6 +1,7 @@
 ﻿using CloudinaryDotNet;
 using CloudinaryDotNet.Actions;
 using LeaveManagement.Application.Interfaces;
+using LeaveManagement.Domain.Exceptions;
 using Microsoft.AspNetCore.Http;
 
 namespace LeaveManagement.Infrastructure.Services;
@@ -18,7 +19,7 @@ public class CloudinaryService : IPhotoService
     {
         if (file == null || file.Length == 0)
         {
-            throw new Domain.Exceptions.ValidationException("Invalid file provided.");
+            throw new ValidationException("Invalid file provided.");
         }
 
         await using var stream = file.OpenReadStream();
@@ -38,5 +39,52 @@ public class CloudinaryService : IPhotoService
         }
 
         return uploadResult.SecureUrl.ToString();
+    }
+
+    public async Task<string> UploadDocumentAsync(
+        IFormFile file,
+        string folder = "employee-documents",
+        CancellationToken cancellationToken = default)
+    {
+        if (file == null || file.Length == 0)
+        {
+            throw new ValidationException("Invalid file provided.");
+        }
+
+        await using var stream = file.OpenReadStream();
+        var extension = Path.GetExtension(file.FileName).ToLowerInvariant();
+        var isImage = extension is ".jpg" or ".jpeg" or ".png" or ".gif" or ".webp";
+
+        if (isImage)
+        {
+            var imageParams = new ImageUploadParams
+            {
+                File = new FileDescription(file.FileName, stream),
+                Folder = folder
+            };
+
+            var imageResult = await _cloudinary.UploadAsync(imageParams, cancellationToken);
+            if (imageResult.Error != null)
+            {
+                throw new InvalidOperationException($"Cloudinary upload failed: {imageResult.Error.Message}");
+            }
+
+            return imageResult.SecureUrl.ToString();
+        }
+        else
+        {
+            var rawParams = new RawUploadParams
+            {
+                File = new FileDescription(file.FileName, stream),
+                Folder = folder
+            };
+
+            var rawResult = await _cloudinary.UploadAsync(rawParams, "raw", cancellationToken); if (rawResult.Error != null)
+            {
+                throw new InvalidOperationException($"Cloudinary upload failed: {rawResult.Error.Message}");
+            }
+
+            return rawResult.SecureUrl.ToString();
+        }
     }
 }
