@@ -131,6 +131,7 @@ app.UseAuthorization();
 app.UseMiddleware<IdempotencyMiddleware>();
 
 app.MapControllers();
+app.MapGet("/", () => Results.Ok(new { status = "OK", service = "LeaveManagementSystem API" }));
 app.MapHealthChecks("/health");
 app.MapHub<NotificationHub>("/hubs/notifications");
 
